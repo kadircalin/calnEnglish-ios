@@ -267,26 +267,31 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     private func completeGooglePopupVerification() {
-        dismissPopup()
         let js = """
         (function() {
             try {
-                var cid = localStorage.getItem('blarma:v4:pending_challenge') || '';
-                if (!cid && window._blarmaActiveChallengeId) cid = window._blarmaActiveChallengeId;
+                var cid = window._blarmaActiveChallengeId || '';
+                if (!cid) {
+                    var raw = localStorage.getItem('blarma:v4:pending_challenge') || '';
+                    try { cid = (JSON.parse(raw) || {}).challengeId || raw; } catch (e) { cid = raw; }
+                }
                 if (cid) {
                     localStorage.setItem('blarma:v4:verified_challenge_done', cid);
-                    try {
-                        window.dispatchEvent(new StorageEvent('storage', {
-                            key: 'blarma:v4:verified_challenge_done',
-                            newValue: cid
-                        }));
-                    } catch (e) {}
+                }
+                if (typeof completeVerifiedGoogleLogin === 'function') {
+                    completeVerifiedGoogleLogin();
+                } else if (cid) {
+                    window.dispatchEvent(new StorageEvent('storage', {
+                        key: 'blarma:v4:verified_challenge_done',
+                        newValue: cid
+                    }));
                 }
             } catch (e) {}
         })();
         """
-        webView.evaluateJavaScript(js, completionHandler: nil)
-        clearGoogleCookies()
+        webView.evaluateJavaScript(js) { [weak self] _, _ in
+            self?.dismissPopup()
+        }
     }
 
     @objc private func dismissPopup() {

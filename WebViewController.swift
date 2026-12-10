@@ -13,6 +13,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     private var nativePlayer: AVAudioPlayer?
     private var activeAudioToken: Int = 0
+    private var activeTempURL: URL?
 
     private let offlineOverlay = UIView()
     private let offlineLabel = UILabel()
@@ -51,8 +52,6 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
-        // Native Swift AVAudioPlayer bridge — plays aloud even when iPhone Silent Switch is ON
-        // with zero Dynamic Island media pill.
         config.userContentController.add(self, name: "calnAudio")
 
         let nativeBridgeJS = """
@@ -108,8 +107,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
               let action = dict["action"] as? String else { return }
 
         if action == "stop" {
-            nativePlayer?.stop()
-            nativePlayer = nil
+            stopNativePlayer()
             return
         }
 
@@ -123,9 +121,14 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try? session.setActive(true)
 
-            nativePlayer?.stop()
+            stopNativePlayer()
             do {
-                let player = try AVAudioPlayer(data: data)
+                let tmpURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("caln_tts_\(token).mp3")
+                try data.write(to: tmpURL, options: .atomic)
+                self.activeTempURL = tmpURL
+
+                let player = try AVAudioPlayer(contentsOf: tmpURL)
                 player.delegate = self
                 player.enableRate = true
                 player.rate = max(0.5, min(2.0, rate))
@@ -140,8 +143,22 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
+    private func stopNativePlayer() {
+        nativePlayer?.stop()
+        nativePlayer = nil
+        if let oldURL = activeTempURL {
+            try? FileManager.default.removeItem(at: oldURL)
+            activeTempURL = nil
+        }
+    }
+
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        notifyNativeAudioEnded(token: activeAudioToken)
+        let doneToken = activeAudioToken
+        if let oldURL = activeTempURL {
+            try? FileManager.default.removeItem(at: oldURL)
+            activeTempURL = nil
+        }
+        notifyNativeAudioEnded(token: doneToken)
     }
 
     private func notifyNativeAudioEnded(token: Int) {
@@ -198,7 +215,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         offlineOverlay.isHidden = true
         let request = URLRequest(
             url: appURL,
-            cachePolicy: .useProtocolCachePolicy,
+            cachePolicy: .reloadIgnoringLocalCacheData,
             timeoutInterval: 25
         )
         webView.load(request)

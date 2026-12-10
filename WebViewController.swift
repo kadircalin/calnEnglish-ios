@@ -4,16 +4,16 @@ import AVFoundation
 
 final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, AVAudioPlayerDelegate {
 
-    private let appURL = URL(string: "https://dancing-gelato-dc5ef6.netlify.app/")!
+    private let appURL = URL(string: "https://cheerful-taiyaki-f17374.netlify.app/")!
     private let bgColor = UIColor(red: 11/255, green: 11/255, blue: 11/255, alpha: 1)
 
     private var webView: WKWebView!
-    private var popupContainer: UIView?
     private var popupWebView: WKWebView?
+    private var popupContainer: UIViewController?
 
-    private var nativePlayer: AVAudioPlayer?
+    private var audioPlayer: AVAudioPlayer?
     private var activeAudioToken: Int = 0
-    private var activeTempURL: URL?
+    private var activeAudioTempURL: URL?
 
     private let offlineOverlay = UIView()
     private let offlineLabel = UILabel()
@@ -26,21 +26,22 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = bgColor
-        clearGoogleCookies()
+        activatePlaybackAudioSession()
         setupWebView()
         setupOfflineOverlay()
-        loadApp()
+        clearGoogleCookies { [weak self] in
+            self?.loadApp()
+        }
     }
 
-    private func clearGoogleCookies() {
-        let store = WKWebsiteDataStore.default().httpCookieStore
-        store.getAllCookies { cookies in
-            for cookie in cookies {
-                let domain = cookie.domain.lowercased()
-                if domain.contains("google.com") || domain.contains("gstatic.com") {
-                    store.delete(cookie, completionHandler: nil)
-                }
-            }
+    private func activatePlaybackAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true)
+        } catch {
+            try? session.setCategory(.playback)
+            try? session.setActive(true)
         }
     }
 
@@ -50,7 +51,6 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
         config.userContentController.add(self, name: "calnAudio")
 
@@ -60,7 +60,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             try {
                 if ('audioSession' in navigator) {
                     var fakeSession = {
-                        _type: 'ambient',
+                        _type: 'playback',
                         get type() { return this._type; },
                         set type(v) { this._type = v; }
                     };
@@ -97,77 +97,6 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
-    }
-
-    // MARK: - WKScriptMessageHandler (Native iOS AVAudioPlayer)
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "calnAudio",
-              let dict = message.body as? [String: Any],
-              let action = dict["action"] as? String else { return }
-
-        if action == "stop" {
-            stopNativePlayer()
-            return
-        }
-
-        if action == "play",
-           let b64 = dict["base64"] as? String,
-           let data = Data(base64Encoded: b64) {
-            let rate = (dict["rate"] as? Double).map { Float($0) } ?? 1.0
-            let token = (dict["token"] as? Int) ?? 0
-
-            let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try? session.setActive(true)
-
-            stopNativePlayer()
-            do {
-                let tmpURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("caln_tts_\(token).mp3")
-                try data.write(to: tmpURL, options: .atomic)
-                self.activeTempURL = tmpURL
-
-                let player = try AVAudioPlayer(contentsOf: tmpURL)
-                player.delegate = self
-                player.enableRate = true
-                player.rate = max(0.5, min(2.0, rate))
-                player.volume = 1.0
-                player.prepareToPlay()
-                self.nativePlayer = player
-                self.activeAudioToken = token
-                player.play()
-            } catch {
-                notifyNativeAudioEnded(token: token)
-            }
-        }
-    }
-
-    private func stopNativePlayer() {
-        nativePlayer?.stop()
-        nativePlayer = nil
-        if let oldURL = activeTempURL {
-            try? FileManager.default.removeItem(at: oldURL)
-            activeTempURL = nil
-        }
-    }
-
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        let doneToken = activeAudioToken
-        if let oldURL = activeTempURL {
-            try? FileManager.default.removeItem(at: oldURL)
-            activeTempURL = nil
-        }
-        notifyNativeAudioEnded(token: doneToken)
-    }
-
-    private func notifyNativeAudioEnded(token: Int) {
-        DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript(
-                "window.__calnNativeAudioEnded && window.__calnNativeAudioEnded(\(token));",
-                completionHandler: nil
-            )
-        }
     }
 
     private func setupOfflineOverlay() {
@@ -213,91 +142,183 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     private func loadApp() {
         offlineOverlay.isHidden = true
-        let request = URLRequest(
-            url: appURL,
-            cachePolicy: .reloadIgnoringLocalCacheData,
-            timeoutInterval: 25
-        )
-        webView.load(request)
+        let cacheTypes: Set<String> = [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]
+        WKWebsiteDataStore.default().removeData(ofTypes: cacheTypes, modifiedSince: .distantPast) { [weak self] in
+            guard let self = self else { return }
+            let request = URLRequest(
+                url: self.appURL,
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: 25
+            )
+            self.webView.load(request)
+        }
     }
 
     @objc private func retryTapped() {
-        (UIApplication.shared.delegate as? AppDelegate)?.configureAudioSession()
+        activatePlaybackAudioSession()
         loadApp()
     }
 
-    @objc private func closePopupTapped() {
-        dismissPopupWebView()
+    // MARK: - Native AVAudioPlayer Bridge (Bypasses iPhone Silent Switch 100%)
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "calnAudio", let body = message.body as? [String: Any] else { return }
+        let action = body["action"] as? String ?? ""
+
+        if action == "stop" {
+            stopNativeAudio()
+            return
+        }
+
+        if action == "play" {
+            guard let b64 = body["base64"] as? String,
+                  let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+                  data.count >= 200 else {
+                if let tok = body["token"] as? Int {
+                    notifyAudioEnded(token: tok)
+                }
+                return
+            }
+            let rate = (body["rate"] as? Double) ?? 1.0
+            let token = (body["token"] as? Int) ?? 0
+            playNativeAudio(data: data, rate: Float(rate), token: token)
+        }
     }
 
-    private func dismissPopupWebView() {
+    private func stopNativeAudio() {
+        audioPlayer?.stop()
+        audioPlayer?.delegate = nil
+        audioPlayer = nil
+        if let oldURL = activeAudioTempURL {
+            try? FileManager.default.removeItem(at: oldURL)
+            activeAudioTempURL = nil
+        }
+    }
+
+    private func playNativeAudio(data: Data, rate: Float, token: Int) {
+        stopNativeAudio()
+        activeAudioToken = token
+        activatePlaybackAudioSession()
+
+        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("caln_tts_\(token).mp3")
+        do {
+            try data.write(to: tmpURL, options: .atomic)
+            activeAudioTempURL = tmpURL
+            let player = try AVAudioPlayer(contentsOf: tmpURL)
+            player.delegate = self
+            player.enableRate = true
+            player.rate = max(0.5, min(2.0, rate))
+            player.volume = 1.0
+            player.prepareToPlay()
+            audioPlayer = player
+            if !player.play() {
+                notifyAudioEnded(token: token)
+            }
+        } catch {
+            notifyAudioEnded(token: token)
+        }
+    }
+
+    private func notifyAudioEnded(token: Int) {
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript("if (window.__calnNativeAudioEnded) { window.__calnNativeAudioEnded(\(token)); }", completionHandler: nil)
+        }
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let tok = activeAudioToken
+        if let oldURL = activeAudioTempURL {
+            try? FileManager.default.removeItem(at: oldURL)
+            activeAudioTempURL = nil
+        }
+        notifyAudioEnded(token: tok)
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        let tok = activeAudioToken
+        notifyAudioEnded(token: tok)
+    }
+
+    // MARK: - Google Login Cookie Reset & Popup Verification
+
+    private func clearGoogleCookies(completion: (() -> Void)? = nil) {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        store.getAllCookies { cookies in
+            let googleCookies = cookies.filter {
+                $0.domain.lowercased().contains("google.com") ||
+                $0.domain.lowercased().contains("gstatic.com") ||
+                $0.domain.lowercased().contains("youtube.com")
+            }
+            let group = DispatchGroup()
+            for cookie in googleCookies {
+                group.enter()
+                store.delete(cookie) { group.leave() }
+            }
+            group.notify(queue: .main) {
+                completion?()
+            }
+        }
+    }
+
+    private func isGoogleRobotsVerificationURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        let isGoogleRootHost = (host == "www.google.com" || host == "google.com")
+        return isGoogleRootHost && url.path == "/robots.txt"
+    }
+
+    private func completeGooglePopupVerification() {
+        dismissPopup()
+        let js = """
+        (function() {
+            try {
+                var cid = localStorage.getItem('blarma:v4:pending_challenge') || '';
+                if (!cid && window._blarmaActiveChallengeId) cid = window._blarmaActiveChallengeId;
+                if (cid) {
+                    localStorage.setItem('blarma:v4:verified_challenge_done', cid);
+                    try {
+                        window.dispatchEvent(new StorageEvent('storage', {
+                            key: 'blarma:v4:verified_challenge_done',
+                            newValue: cid
+                        }));
+                    } catch (e) {}
+                }
+            } catch (e) {}
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+        clearGoogleCookies()
+    }
+
+    @objc private func dismissPopup() {
         popupWebView?.navigationDelegate = nil
         popupWebView?.uiDelegate = nil
-        popupWebView?.removeFromSuperview()
-        popupContainer?.removeFromSuperview()
         popupWebView = nil
+        popupContainer?.dismiss(animated: true, completion: nil)
         popupContainer = nil
         clearGoogleCookies()
     }
 
-    private func notifyMainWebViewGoogleLoginVerified() {
-        let js = """
-        (function() {
-            var cid = window._blarmaActiveChallengeId;
-            if (!cid) {
-                try {
-                    var raw = localStorage.getItem('blarma:v4:pending_challenge');
-                    if (raw) cid = JSON.parse(raw).challengeId;
-                } catch (e) {}
-            }
-            if (cid) {
-                window._blarmaActiveChallengeId = cid;
-                try { localStorage.setItem('blarma:v4:verified_challenge_done', cid); } catch (e) {}
-                try {
-                    window.dispatchEvent(new StorageEvent('storage', {
-                        key: 'blarma:v4:verified_challenge_done',
-                        newValue: cid
-                    }));
-                } catch (e) {
-                    var ev = document.createEvent('Event');
-                    ev.initEvent('storage', false, false);
-                    ev.key = 'blarma:v4:verified_challenge_done';
-                    ev.newValue = cid;
-                    window.dispatchEvent(ev);
-                }
-            }
-        })();
-        """
-        webView.evaluateJavaScript(js, completionHandler: nil)
-    }
-
     // MARK: - WKNavigationDelegate
 
-    func webView(
-        _ webView: WKWebView,
-        decidePolicyFor navigationAction: WKNavigationAction,
-        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
-    ) {
-        if let url = navigationAction.request.url,
-           let host = url.host?.lowercased(),
-           (host == "www.google.com" || host == "google.com"),
-           url.path.lowercased() == "/robots.txt" {
-            decisionHandler(.cancel)
-            if webView == popupWebView {
-                dismissPopupWebView()
-                notifyMainWebViewGoogleLoginVerified()
-            } else {
-                loadApp()
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if webView == popupWebView, let url = navigationAction.request.url {
+            if isGoogleRobotsVerificationURL(url) {
+                decisionHandler(.cancel)
+                completeGooglePopupVerification()
+                return
             }
-            return
         }
         decisionHandler(.allow)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView == popupWebView, let url = webView.url, isGoogleRobotsVerificationURL(url) {
+            completeGooglePopupVerification()
+            return
+        }
         if webView == self.webView {
             offlineOverlay.isHidden = true
-            (UIApplication.shared.delegate as? AppDelegate)?.configureAudioSession()
+            activatePlaybackAudioSession()
         }
     }
 
@@ -323,73 +344,68 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        dismissPopupWebView()
+        let popup = WKWebView(frame: .zero, configuration: configuration)
+        popup.translatesAutoresizingMaskIntoConstraints = false
+        popup.navigationDelegate = self
+        popup.uiDelegate = self
 
-        let container = UIView()
-        container.translatesAutoresizingMaskIntoConstraints = false
-        container.backgroundColor = bgColor
+        let vc = UIViewController()
+        vc.view.backgroundColor = bgColor
 
-        let header = UIView()
-        header.translatesAutoresizingMaskIntoConstraints = false
-        header.backgroundColor = UIColor(red: 17/255, green: 22/255, blue: 33/255, alpha: 1)
+        let topBar = UIView()
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        topBar.backgroundColor = UIColor(red: 20/255, green: 20/255, blue: 24/255, alpha: 1)
 
-        let titleLabel = UILabel()
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.text = "Google ile Giriş"
-        titleLabel.textColor = .white
-        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        let titleLbl = UILabel()
+        titleLbl.translatesAutoresizingMaskIntoConstraints = false
+        titleLbl.text = "Google ile Doğrula"
+        titleLbl.textColor = .white
+        titleLbl.font = .systemFont(ofSize: 16, weight: .semibold)
 
         let closeBtn = UIButton(type: .system)
         closeBtn.translatesAutoresizingMaskIntoConstraints = false
         closeBtn.setTitle("Kapat", for: .normal)
-        closeBtn.setTitleColor(UIColor(red: 147/255, green: 197/255, blue: 253/255, alpha: 1), for: .normal)
+        closeBtn.setTitleColor(UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 1), for: .normal)
         closeBtn.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-        closeBtn.addTarget(self, action: #selector(closePopupTapped), for: .touchUpInside)
+        closeBtn.addTarget(self, action: #selector(dismissPopup), for: .touchUpInside)
 
-        header.addSubview(titleLabel)
-        header.addSubview(closeBtn)
-
-        let child = WKWebView(frame: .zero, configuration: configuration)
-        child.translatesAutoresizingMaskIntoConstraints = false
-        child.navigationDelegate = self
-        child.uiDelegate = self
-        child.backgroundColor = .white
-
-        container.addSubview(header)
-        container.addSubview(child)
-        view.addSubview(container)
+        topBar.addSubview(titleLbl)
+        topBar.addSubview(closeBtn)
+        vc.view.addSubview(topBar)
+        vc.view.addSubview(popup)
 
         NSLayoutConstraint.activate([
-            container.topAnchor.constraint(equalTo: view.topAnchor),
-            container.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            container.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            container.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            topBar.topAnchor.constraint(equalTo: vc.view.safeAreaLayoutGuide.topAnchor),
+            topBar.leadingAnchor.constraint(equalTo: vc.view.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: vc.view.trailingAnchor),
+            topBar.heightAnchor.constraint(equalToConstant: 48),
 
-            header.topAnchor.constraint(equalTo: container.topAnchor),
-            header.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            header.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            header.bottomAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: 46),
+            titleLbl.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
+            titleLbl.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
 
-            titleLabel.centerXAnchor.constraint(equalTo: header.centerXAnchor),
-            titleLabel.bottomAnchor.constraint(equalTo: header.bottomAnchor, constant: -12),
+            closeBtn.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -16),
+            closeBtn.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
 
-            closeBtn.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
-            closeBtn.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-
-            child.topAnchor.constraint(equalTo: header.bottomAnchor),
-            child.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            child.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            child.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            popup.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            popup.leadingAnchor.constraint(equalTo: vc.view.leadingAnchor),
+            popup.trailingAnchor.constraint(equalTo: vc.view.trailingAnchor),
+            popup.bottomAnchor.constraint(equalTo: vc.view.bottomAnchor),
         ])
 
-        self.popupContainer = container
-        self.popupWebView = child
-        return child
+        self.popupWebView = popup
+        self.popupContainer = vc
+        vc.modalPresentationStyle = .pageSheet
+        present(vc, animated: true, completion: nil)
+
+        if let url = navigationAction.request.url {
+            popup.load(URLRequest(url: url))
+        }
+        return popup
     }
 
     func webViewDidClose(_ webView: WKWebView) {
         if webView == popupWebView {
-            dismissPopupWebView()
+            dismissPopup()
         }
     }
 

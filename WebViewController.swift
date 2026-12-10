@@ -21,9 +21,24 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = bgColor
+        clearGoogleCookies()
         setupWebView()
         setupOfflineOverlay()
         loadApp()
+    }
+
+    /// Clears only Google sign-in cookies so every new login always requires
+    /// entering the real Gmail password, without touching calnEnglish data.
+    private func clearGoogleCookies() {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        store.getAllCookies { cookies in
+            for cookie in cookies {
+                let domain = cookie.domain.lowercased()
+                if domain.contains("google.com") || domain.contains("gstatic.com") {
+                    store.delete(cookie, completionHandler: nil)
+                }
+            }
+        }
     }
 
     private func setupWebView() {
@@ -148,6 +163,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         popupContainer?.removeFromSuperview()
         popupWebView = nil
         popupContainer = nil
+        clearGoogleCookies()
     }
 
     private func notifyMainWebViewGoogleLoginVerified() {
@@ -188,8 +204,10 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        if let urlStr = navigationAction.request.url?.absoluteString.lowercased(),
-           urlStr.contains("google.com/robots.txt") {
+        if let url = navigationAction.request.url,
+           let host = url.host?.lowercased(),
+           (host == "www.google.com" || host == "google.com"),
+           url.path.lowercased() == "/robots.txt" {
             decisionHandler(.cancel)
             if webView == popupWebView {
                 dismissPopupWebView()

@@ -7,6 +7,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private let bgColor = UIColor(red: 11/255, green: 11/255, blue: 11/255, alpha: 1)
 
     private var webView: WKWebView!
+    private var popupContainer: UIView?
+    private var popupWebView: WKWebView?
+
     private let offlineOverlay = UIView()
     private let offlineLabel = UILabel()
     private let retryButton = UIButton(type: .system)
@@ -29,6 +32,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
         // Prevent WebKit's navigator.audioSession from overriding our native
         // AVAudioSession(.playback, options: [.mixWithOthers]) and triggering
@@ -134,20 +138,58 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         loadApp()
     }
 
+    @objc private func closePopupTapped() {
+        dismissPopupWebView()
+    }
+
+    private func dismissPopupWebView() {
+        popupWebView?.navigationDelegate = nil
+        popupWebView?.uiDelegate = nil
+        popupWebView?.removeFromSuperview()
+        popupContainer?.removeFromSuperview()
+        popupWebView = nil
+        popupContainer = nil
+    }
+
     // MARK: - WKNavigationDelegate
 
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if let urlStr = navigationAction.request.url?.absoluteString,
+           urlStr.contains("google.com/robots.txt") {
+            if webView == popupWebView {
+                // Hide robots.txt instantly while letting the web app's opener detect completion and close the popup
+                popupContainer?.isHidden = true
+                decisionHandler(.allow)
+                return
+            } else {
+                decisionHandler(.cancel)
+                loadApp()
+                return
+            }
+        }
+        decisionHandler(.allow)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        offlineOverlay.isHidden = true
-        (UIApplication.shared.delegate as? AppDelegate)?.configureAudioSession()
+        if webView == self.webView {
+            offlineOverlay.isHidden = true
+            (UIApplication.shared.delegate as? AppDelegate)?.configureAudioSession()
+        }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView == self.webView else { return }
         let nsError = error as NSError
         if nsError.code == NSURLErrorCancelled { return }
         offlineOverlay.isHidden = false
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView == self.webView else { return }
         let nsError = error as NSError
         if nsError.code == NSURLErrorCancelled { return }
         offlineOverlay.isHidden = false
@@ -161,10 +203,74 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            webView.load(URLRequest(url: url))
+        dismissPopupWebView()
+
+        let container = UIView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.backgroundColor = bgColor
+
+        let header = UIView()
+        header.translatesAutoresizingMaskIntoConstraints = false
+        header.backgroundColor = UIColor(red: 17/255, green: 22/255, blue: 33/255, alpha: 1)
+
+        let titleLabel = UILabel()
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.text = "Google ile Giriş"
+        titleLabel.textColor = .white
+        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+
+        let closeBtn = UIButton(type: .system)
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+        closeBtn.setTitle("Kapat", for: .normal)
+        closeBtn.setTitleColor(UIColor(red: 147/255, green: 197/255, blue: 253/255, alpha: 1), for: .normal)
+        closeBtn.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        closeBtn.addTarget(self, action: #selector(closePopupTapped), for: .touchUpInside)
+
+        header.addSubview(titleLabel)
+        header.addSubview(closeBtn)
+
+        let child = WKWebView(frame: .zero, configuration: configuration)
+        child.translatesAutoresizingMaskIntoConstraints = false
+        child.navigationDelegate = self
+        child.uiDelegate = self
+        child.backgroundColor = .white
+
+        container.addSubview(header)
+        container.addSubview(child)
+        view.addSubview(container)
+
+        NSLayoutConstraint.activate([
+            container.topAnchor.constraint(equalTo: view.topAnchor),
+            container.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            container.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            header.topAnchor.constraint(equalTo: container.topAnchor),
+            header.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            header.bottomAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: 46),
+
+            titleLabel.centerXAnchor.constraint(equalTo: header.centerXAnchor),
+            titleLabel.bottomAnchor.constraint(equalTo: header.bottomAnchor, constant: -12),
+
+            closeBtn.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
+            closeBtn.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+
+            child.topAnchor.constraint(equalTo: header.bottomAnchor),
+            child.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            child.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            child.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+        ])
+
+        self.popupContainer = container
+        self.popupWebView = child
+        return child
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        if webView == popupWebView {
+            dismissPopupWebView()
         }
-        return nil
     }
 
     func webView(

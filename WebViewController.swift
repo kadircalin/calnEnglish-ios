@@ -1,7 +1,8 @@
 import UIKit
 import WebKit
+import AVFoundation
 
-final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, AVAudioPlayerDelegate {
 
     private let appURL = URL(string: "https://dancing-gelato-dc5ef6.netlify.app/")!
     private let bgColor = UIColor(red: 11/255, green: 11/255, blue: 11/255, alpha: 1)
@@ -9,6 +10,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private var webView: WKWebView!
     private var popupContainer: UIView?
     private var popupWebView: WKWebView?
+
+    private var nativePlayer: AVAudioPlayer?
+    private var activeAudioToken: Int = 0
 
     private let offlineOverlay = UIView()
     private let offlineLabel = UILabel()
@@ -27,8 +31,6 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         loadApp()
     }
 
-    /// Clears only Google sign-in cookies so every new login always requires
-    /// entering the real Gmail password, without touching calnEnglish data.
     private func clearGoogleCookies() {
         let store = WKWebsiteDataStore.default().httpCookieStore
         store.getAllCookies { cookies in
@@ -49,8 +51,10 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
-        // Native AVAudioSession(.playback, options: [.mixWithOthers]) handles Silent Mode
-        // without triggering the Dynamic Island media pill.
+        // Native Swift AVAudioPlayer bridge — plays aloud even when iPhone Silent Switch is ON
+        // with zero Dynamic Island media pill.
+        config.userContentController.add(self, name: "calnAudio")
+
         let nativeBridgeJS = """
         (function() {
             window.__CALN_NATIVE_IOS__ = true;
@@ -94,6 +98,59 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
+    }
+
+    // MARK: - WKScriptMessageHandler (Native iOS AVAudioPlayer)
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "calnAudio",
+              let dict = message.body as? [String: Any],
+              let action = dict["action"] as? String else { return }
+
+        if action == "stop" {
+            nativePlayer?.stop()
+            nativePlayer = nil
+            return
+        }
+
+        if action == "play",
+           let b64 = dict["base64"] as? String,
+           let data = Data(base64Encoded: b64) {
+            let rate = (dict["rate"] as? Double).map { Float($0) } ?? 1.0
+            let token = (dict["token"] as? Int) ?? 0
+
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? session.setActive(true)
+
+            nativePlayer?.stop()
+            do {
+                let player = try AVAudioPlayer(data: data)
+                player.delegate = self
+                player.enableRate = true
+                player.rate = max(0.5, min(2.0, rate))
+                player.volume = 1.0
+                player.prepareToPlay()
+                self.nativePlayer = player
+                self.activeAudioToken = token
+                player.play()
+            } catch {
+                notifyNativeAudioEnded(token: token)
+            }
+        }
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        notifyNativeAudioEnded(token: activeAudioToken)
+    }
+
+    private func notifyNativeAudioEnded(token: Int) {
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript(
+                "window.__calnNativeAudioEnded && window.__calnNativeAudioEnded(\(token));",
+                completionHandler: nil
+            )
+        }
     }
 
     private func setupOfflineOverlay() {

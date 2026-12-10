@@ -34,9 +34,8 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
-        // Prevent WebKit's navigator.audioSession from overriding our native
-        // AVAudioSession(.playback, options: [.mixWithOthers]) and triggering
-        // the Dynamic Island media pill.
+        // Native AVAudioSession(.playback, options: [.mixWithOthers]) handles Silent Mode
+        // without triggering the Dynamic Island media pill.
         let nativeBridgeJS = """
         (function() {
             window.__CALN_NATIVE_IOS__ = true;
@@ -151,6 +150,37 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         popupContainer = nil
     }
 
+    private func notifyMainWebViewGoogleLoginVerified() {
+        let js = """
+        (function() {
+            var cid = window._blarmaActiveChallengeId;
+            if (!cid) {
+                try {
+                    var raw = localStorage.getItem('blarma:v4:pending_challenge');
+                    if (raw) cid = JSON.parse(raw).challengeId;
+                } catch (e) {}
+            }
+            if (cid) {
+                window._blarmaActiveChallengeId = cid;
+                try { localStorage.setItem('blarma:v4:verified_challenge_done', cid); } catch (e) {}
+                try {
+                    window.dispatchEvent(new StorageEvent('storage', {
+                        key: 'blarma:v4:verified_challenge_done',
+                        newValue: cid
+                    }));
+                } catch (e) {
+                    var ev = document.createEvent('Event');
+                    ev.initEvent('storage', false, false);
+                    ev.key = 'blarma:v4:verified_challenge_done';
+                    ev.newValue = cid;
+                    window.dispatchEvent(ev);
+                }
+            }
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     // MARK: - WKNavigationDelegate
 
     func webView(
@@ -158,18 +188,16 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        if let urlStr = navigationAction.request.url?.absoluteString,
+        if let urlStr = navigationAction.request.url?.absoluteString.lowercased(),
            urlStr.contains("google.com/robots.txt") {
+            decisionHandler(.cancel)
             if webView == popupWebView {
-                // Hide robots.txt instantly while letting the web app's opener detect completion and close the popup
-                popupContainer?.isHidden = true
-                decisionHandler(.allow)
-                return
+                dismissPopupWebView()
+                notifyMainWebViewGoogleLoginVerified()
             } else {
-                decisionHandler(.cancel)
                 loadApp()
-                return
             }
+            return
         }
         decisionHandler(.allow)
     }
